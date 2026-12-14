@@ -1,0 +1,31 @@
+{
+  "name": "moose",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Domain-agnostic latent object discovery engine by Boreal Elk",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "discover": "tsx src/cli/discover.ts",
+    "dataset:export": "tsx src/cli/exportDataset.ts",
+    "snapshot:export": "tsx src/cli/exportSnapshot.ts",
+    "snapshot:import": "tsx src/cli/importSnapshot.ts",
+    "db:up": "docker compose up -d",
+    "db:down": "docker compose down"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "pg": "^8.13.3"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.4",
+    "@types/pg": "^8.11.11",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  }
+}

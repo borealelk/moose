@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: moose-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: moose
+      POSTGRES_PASSWORD: moose_dev
+      POSTGRES_DB: moose
+    ports:
+      - "127.0.0.1:15433:5432"
+    volumes:
+      - moose_postgres_data:/var/lib/postgresql/data
+
+volumes:
+  moose_postgres_data:

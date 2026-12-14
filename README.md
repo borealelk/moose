@@ -1,0 +1,49 @@
+# Moose *(by Boreal Elk)*
+
+An open-source, domain-agnostic **Latent Object Discovery Engine**.
+
+Most crawlers scrape product catalogs. **Moose** hunts the *unlisted* things fans obsess over—a guitarist's baritone rig mentioned in a Rig Rundown, a jacket spotted in a 2001 music video, a book held up in an interview—and resolves them into real, buyable listings.
+
+```text
+Subject ("Deftones" | "Wes Anderson" | "THPS 2")
+   │
+   ▼  1. Signal Harvesters   (Wikipedia, Reddit, Shopify /products.json, MusicBrainz, YouTube)
+   ▼  2. Latent Extractor    (Deterministic + Ollama / OpenAI-compatible / Gemini)
+   ▼  3. Commerce Resolvers  (Reverb, Shopify, Discogs, Open Library, eBay/Etsy, Ticketmaster)
+   ▼  4. Relevance Filters   (Pluggable noise-filtering classifiers + human feedback loop)
+```
+
+## 30-Second Zero-DB Tryout
+
+```bash
+npm install
+npm run discover -- --dry-run --blueprint=music-artist "Deftones"
+npm run discover -- --dry-run --blueprint=generic "Wes Anderson"
+```
+
+## Running the Full Service (Postgres Queue + Worker + HTTP API)
+
+```bash
+cp .env.example .env
+npm run dev
+```
+
+Moose listens on **`http://127.0.0.1:4100`** using an isolated `moose` PostgreSQL schema.
+
+### Supported LLM Extractors
+Set `LLM_PROVIDER` in `.env` (`auto` detects whichever is configured):
+* **`ollama`** — Local open-weights models (`OLLAMA_MODEL=qwen2.5:7b` or future `borealelk/moose-extract`)
+* **`openai`** — OpenAI, OpenRouter, Groq, Together, or LM Studio (`OPENAI_BASE_URL` + `OPENAI_API_KEY`)
+* **`gemini`** — Google Gemini (`GEMINI_API_KEY`)
+* **`none`** — Pure deterministic extraction (zero LLM required)
+
+### Training Your Own Extractor & Relevance Classifiers
+Moose passively builds clean, non-Spotify open-signal datasets as you use it:
+```bash
+# Label listings via API: POST /v1/listings/:id/label { "label": "approved" | "rejected" }
+# Export Unsloth/ChatML + Classifier JSONL datasets:
+npm run dataset:export
+```
+
+## License
+MIT — see [LICENSE](./LICENSE). Contributions welcome—see [CONTRIBUTING.md](./CONTRIBUTING.md).
