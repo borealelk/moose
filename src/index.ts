@@ -13,6 +13,7 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'moose',
+    signedCallbacks: Boolean(process.env.MOOSE_WEBHOOK_SECRET),
     studio: 'Boreal Elk',
     providers: getProviderCapabilities(),
   });

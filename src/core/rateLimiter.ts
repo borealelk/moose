@@ -78,7 +78,7 @@ function sanitizeHeaders(headers?: Record<string, string>): Record<string, strin
   for (const [k, v] of Object.entries(headers)) {
     const lower = k.toLowerCase();
     clean[k] =
-      lower === 'authorization' || lower === 'x-api-key' || lower === 'cookie'
+      lower === 'authorization' || lower === 'x-api-key' || lower === 'cookie' || lower === 'x-moose-signature'
         ? '[REDACTED]'
         : v;
   }

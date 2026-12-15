@@ -47,3 +47,12 @@ npm run dataset:export
 
 ## License
 MIT — see [LICENSE](./LICENSE). Contributions welcome—see [CONTRIBUTING.md](./CONTRIBUTING.md).
+
+## Redstart integration
+
+Set MOOSE_WEBHOOK_SECRET to the same random 32-byte secret used by Redstart.
+Moose signs the timestamp plus a period plus the raw JSON body using HMAC-SHA256.
+The X-Moose-Timestamp header contains Unix milliseconds and X-Moose-Signature
+contains the hex digest. The dispatchId query parameter is echoed in the signed body.
+Failed callback delivery uses the crawl job retry schedule. Standalone installations
+can omit the key for unsigned callbacks. Run `npm test` for signing tests.

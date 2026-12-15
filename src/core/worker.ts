@@ -1,3 +1,4 @@
+import { webhookHeaders } from './webhook.js';
 import { getBlueprint } from '../blueprints/index.js';
 import { runRelevancePipeline } from '../classifiers/relevanceFilter.js';
 import { extractLatentObjectLeads } from '../extractors/latentExtractor.js';
@@ -433,6 +434,29 @@ export async function processNextMooseJob(): Promise<boolean> {
       `Moose job ${job.subject.name}`,
     );
 
+    if (job.webhook_url) {
+      const body = JSON.stringify({
+        dispatchId: new URL(job.webhook_url).searchParams.get('dispatchId'),
+        event: 'subject.discovered',
+        blueprint: job.subject.blueprint,
+        externalKey: job.subject.externalKey,
+        name: job.subject.name,
+        metadata: out.metadata,
+        listings: out.listings,
+      });
+      const response = await politeFetch(job.webhook_url, {
+        provider: 'webhook',
+        subjectId: job.subject.id,
+        subjectName: job.subject.name,
+        method: 'POST',
+        headers: webhookHeaders(body, process.env.MOOSE_WEBHOOK_SECRET),
+        body,
+        timeoutMs: 8000,
+        maxAttempts: 2,
+      });
+      if (!response.ok) throw new Error('Webhook returned HTTP ' + response.status);
+    }
+
     await pool.query(
       `
       UPDATE moose.crawl_jobs
@@ -445,9 +469,9 @@ export async function processNextMooseJob(): Promise<boolean> {
         locked_at = NULL,
         finished_at = NOW(),
         updated_at = NOW()
-      WHERE id = $4
+      WHERE id = $4 AND webhook_url IS NOT DISTINCT FROM $5
       `,
-      [out.signalsFound, out.leadsFound, out.listingsFound, job.id],
+      [out.signalsFound, out.leadsFound, out.listingsFound, job.id, job.webhook_url],
     );
 
     console.log(
@@ -468,28 +492,6 @@ export async function processNextMooseJob(): Promise<boolean> {
       timestamp: new Date().toISOString(),
     });
 
-    // Optional webhook push back to consuming app (e.g. Redstart!)
-    if (job.webhook_url) {
-      await politeFetch(job.webhook_url, {
-        provider: 'webhook',
-        subjectId: job.subject.id,
-        subjectName: job.subject.name,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          event: 'subject.discovered',
-          blueprint: job.subject.blueprint,
-          externalKey: job.subject.externalKey,
-          name: job.subject.name,
-          metadata: out.metadata,
-          listings: out.listings,
-        }),
-        timeoutMs: 8000,
-        maxAttempts: 2,
-      }).catch((err) => {
-        console.warn(`[moose:worker] Webhook delivery failed for ${job.subject.name}:`, err);
-      });
-    }
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
     const retry = job.attempts < job.max_attempts;
@@ -506,7 +508,7 @@ export async function processNextMooseJob(): Promise<boolean> {
         next_run_at = CASE WHEN $4::boolean THEN NOW() + ($5 || ' minutes')::interval ELSE next_run_at END,
         finished_at = CASE WHEN $4::boolean THEN NULL ELSE NOW() END,
         updated_at = NOW()
-      WHERE id = $6
+      WHERE id = $6 AND webhook_url IS NOT DISTINCT FROM $7
       `,
       [
         retry ? 'pending' : 'failed',
@@ -514,7 +516,7 @@ export async function processNextMooseJob(): Promise<boolean> {
         message.slice(0, 500),
         retry,
         String(backoffMins),
-        job.id,
+        job.id, job.webhook_url,
       ],
     );
 
