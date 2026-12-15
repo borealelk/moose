@@ -16,7 +16,7 @@ export const config = {
   host: readEnv('HOST', '127.0.0.1'),
   databaseUrl: readEnv(
     'DATABASE_URL',
-    'postgres://spotify_merch:spotify_merch_dev@127.0.0.1:15432/spotify_merch',
+    'postgres://moose:moose_dev@127.0.0.1:15433/moose',
   ),
   userAgent: 'Moose/0.2.0 (Boreal Elk Latent Discovery Engine; contact@borealelk.dev)',
   llm: {

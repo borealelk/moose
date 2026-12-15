@@ -25,6 +25,7 @@ npm run discover -- --dry-run --blueprint=generic "Wes Anderson"
 
 ```bash
 cp .env.example .env
+npm run db:up
 npm run dev
 ```
 
@@ -48,9 +49,17 @@ npm run dataset:export
 ## License
 MIT — see [LICENSE](./LICENSE). Contributions welcome—see [CONTRIBUTING.md](./CONTRIBUTING.md).
 
-## Redstart integration
+## Container image
 
-Set MOOSE_WEBHOOK_SECRET to the same random 32-byte secret used by Redstart.
+GitHub Actions verifies pull requests and publishes images to GHCR on pushes
+to main and manual runs. The upstream image is ghcr.io/borealelk/moose, tagged
+with latest and the commit SHA. Forks publish under their own repository name.
+Deployment and host credentials belong to the operator. Set DATABASE_URL to a
+PostgreSQL instance reachable from the container. The API listens on port 4100.
+
+## Optional webhook integration
+
+Set MOOSE_WEBHOOK_SECRET to the same random 32-byte secret used by the receiver.
 Moose signs the timestamp plus a period plus the raw JSON body using HMAC-SHA256.
 The X-Moose-Timestamp header contains Unix milliseconds and X-Moose-Signature
 contains the hex digest. The dispatchId query parameter is echoed in the signed body.
