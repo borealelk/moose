@@ -1,3 +1,4 @@
+import { resolveActiveLlmProvider } from '../config.js';
 import { generateStructuredJson } from '../core/llmClient.js';
 import type {
   DiscoveryBlueprint,
@@ -18,33 +19,48 @@ interface PatternRule {
 const DETERMINISTIC_RULES: PatternRule[] = [
   {
     regex:
-      /\b((?:Fender|Gibson|Ibanez|ESP|LTD|PRS|Schecter|Jackson|Gretsch|Rickenbacker|Music Man|Epiphone|Squier)\s+[A-Z0-9][A-Za-z0-9\-']+(?:\s+[A-Z0-9][A-Za-z0-9\-']+){0,3})\b/g,
+      /\b((?:Fender|Gibson|Ibanez|ESP|LTD|PRS|Schecter|Jackson|Gretsch|Rickenbacker|Music Man|Epiphone|Squier)[ \t]+[A-Z0-9][A-Za-z0-9\-']*(?:[ \t]+[A-Z0-9][A-Za-z0-9\-']*){0,3})\b/g,
     category: 'gear',
     resolver: 'reverb',
     subtitle: 'Instrument Spotted in Lore',
   },
   {
     regex:
-      /\b((?:Mesa\/?Boogie|Marshall|Orange|Ampeg|Vox|Diezel|Peavey|Friedman|Soldano|Bogner|EVH|Roland|Akai|Moog|Korg|Sequential|Prophet|Shure|Neumann)\s+[A-Z0-9][A-Za-z0-9\-']+(?:\s+[A-Z0-9][A-Za-z0-9\-']+){0,2})\b/g,
+      /\b((?:Mesa\/?Boogie|Marshall|Orange|Ampeg|Vox|Diezel|Peavey|Friedman|Soldano|Bogner|EVH|Roland|Akai|Moog|Korg|Sequential|Prophet|Shure|Neumann)[ \t]+[A-Z0-9][A-Za-z0-9\-']*(?:[ \t]+[A-Z0-9][A-Za-z0-9\-']*){0,2})\b/g,
     category: 'gear',
     resolver: 'reverb',
     subtitle: 'Amp / Synth / Studio Rig',
   },
   {
     regex:
-      /\b((?:Boss|Electro-Harmonix|Big Muff|Strymon|EarthQuaker|MXR|Dunlop|ProCo Rat|Ibanez Tube Screamer|Line 6|DigiTech|Eventide|Walrus Audio|Chase Bliss)\s+[A-Z0-9][A-Za-z0-9\-']+(?:\s+[A-Za-z0-9\-']+){0,2})\b/g,
+      /\b((?:Boss|Electro-Harmonix|Big Muff|Strymon|EarthQuaker|MXR|Dunlop|ProCo Rat|Ibanez Tube Screamer|Line 6|DigiTech|Eventide|Walrus Audio|Chase Bliss)[ \t]+[A-Z0-9][A-Za-z0-9\-']*(?:[ \t]+[A-Z0-9][A-Za-z0-9\-']*){0,2})\b/g,
     category: 'gear',
     resolver: 'reverb',
     subtitle: 'Pedal / Effect Spotted',
   },
   {
     regex:
-      /\b((?:Dickies|Carhartt|Dr\.?\s*Martens|Ray-Ban|Casio|Seiko|Polaroid|Leica|Vans|Converse|Adidas|Nike)\s+[A-Z0-9][A-Za-z0-9\-']+(?:\s+[A-Za-z0-9\-']+){0,2})\b/g,
+      /\b((?:Dickies|Carhartt|Dr\.?\s*Martens|Ray-Ban|Casio|Seiko|Polaroid|Leica|Vans|Converse|Adidas|Nike)[ \t]+[A-Z0-9][A-Za-z0-9\-']*(?:[ \t]+[A-Z0-9][A-Za-z0-9\-']*){0,2})\b/g,
     category: 'apparel',
     resolver: 'marketplace',
     subtitle: 'Style / Prop Reference',
   },
 ];
+
+// Ambiguous brands also appear as people, places, bands and record titles.
+// Require recognizable model evidence for those brands and for apparel searches.
+function isProductCandidate(name: string, category: LeadCategory): boolean {
+  if (category === 'apparel') {
+    // Strip calendar years before looking for numeric product codes.
+    const product = name.replace(/\b(?:19|20)\d{2}\b/g, '');
+    return /\b(?:Air Max|Air Force|Jordan|Dunk|Cortez|Superstar|Samba|Gazelle|Chuck Taylor|All Star|Old Skool|Sk8-Hi|Slip-On|Wayfarer|Aviator|G-Shock|Detroit Jacket|boots?|shoes?|sneakers?|jacket|hoodie|pants|jeans|watch|camera)\b|\d{3}/i.test(product);
+  }
+  if (/^\S+ (?:Drums|Guitar|Amplifier|Bass|Keyboards)$/i.test(name)) return false;
+  if (/^(?:Orange|Jackson|Marshall|Roland|Boss|Friedman|Prophet|Vox) /i.test(name)) {
+    return /\b(?:[A-Z]+-?\d+[A-Z0-9-]*|\d{3,4}[A-Z]*|[A-Z]+[ -]\d{2,}|Plexi|Bluesbreaker|Jubilee|JCM|JVM|Rockerverb|Terror|Jazz Chorus|Juno|Jupiter|Katana|Dinky|Soloist|Rhoads|King V|Kelly|Warrior|Doubleneck|Signature|Roundhorn|Super Lead|Super Bass)\b/i.test(name.split(' ').slice(1).join(' '));
+  }
+  return true;
+}
 
 function slugKey(prefix: string, text: string): string {
   return `${prefix}-${text.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48)}`;
@@ -74,10 +90,14 @@ function extractDeterministicLeads(
     const text = `${signal.title}\n${signal.content}`;
 
     for (const rule of DETERMINISTIC_RULES) {
+      if (signal.source === 'member-equipment' && rule.category !== 'gear') continue;
       rule.regex.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = rule.regex.exec(text)) !== null) {
-        const candidate = match[1].trim().replace(/[.,;:]+$/, '');
+        const candidate = match[1].trim()
+          .replace(/\s+(?:In|On|At|By|From|And|With|For|The)\b.*$/, '')
+          .replace(/\b(Stratocaster|Jazzmaster|Telecaster|Flying V)s$/, '$1');
+        if (!isProductCandidate(candidate, rule.category)) continue;
         if (candidate.length < 6 || candidate.length > 52) continue;
 
         const candNorm = candidate.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -96,6 +116,7 @@ function extractDeterministicLeads(
           leadKey: key,
           name: candidate,
           subtitle: rule.subtitle,
+          associatedPerson: typeof signal.payload?.member === 'string' ? signal.payload.member : null,
           whyItMatters: `Mentioned in ${signal.source} signal for ${subject.name}: "${signal.title.slice(0, 110)}"`,
           searchQuery: candidate,
           preferredResolver: rule.resolver,
@@ -151,6 +172,8 @@ function extractDeterministicLeads(
       searchQuery: `${member.name} signature`,
       preferredResolver: 'reverb',
       evidenceSource: 'musicbrainz',
+      evidenceUrl: typeof metadata.musicbrainzId === 'string'
+        ? 'https://musicbrainz.org/artist/' + metadata.musicbrainzId : null,
       confidence: 80,
     });
   }
@@ -248,10 +271,10 @@ export async function extractLatentObjectLeads(
   metadata: Record<string, unknown>,
   blueprint: DiscoveryBlueprint,
 ): Promise<ObjectLeadInput[]> {
-  const [llmLeads, deterministicLeads] = await Promise.all([
-    extractWithLlm(subject, signals, blueprint),
-    Promise.resolve(extractDeterministicLeads(subject, signals, metadata)),
-  ]);
+  const deterministicLeads = extractDeterministicLeads(subject, signals, metadata);
+  const llmLeads = resolveActiveLlmProvider() === 'none'
+    ? []
+    : await extractWithLlm(subject, signals, blueprint);
 
   const merged: ObjectLeadInput[] = [];
   const seen = new Set<string>();

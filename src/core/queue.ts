@@ -94,7 +94,13 @@ export async function enqueueSubjectDiscovery(
     VALUES ($1, 'pending', $2, 'queued', 0, 4, $3, NOW(), NOW())
     ON CONFLICT (subject_id)
     DO UPDATE SET
-      priority = GREATEST(moose.crawl_jobs.priority, EXCLUDED.priority),
+      background = CASE WHEN $4 OR moose.crawl_jobs.status IN ('completed','failed') THEN FALSE ELSE moose.crawl_jobs.background END,
+      catalog_retries = CASE WHEN $4 OR moose.crawl_jobs.status IN ('completed','failed') THEN '{}'::jsonb ELSE moose.crawl_jobs.catalog_retries END,
+      research_pass = CASE WHEN $4 OR moose.crawl_jobs.status IN ('completed','failed') THEN 0 ELSE moose.crawl_jobs.research_pass END,
+      generation = CASE WHEN $4 OR moose.crawl_jobs.status IN ('completed','failed') THEN gen_random_uuid() ELSE moose.crawl_jobs.generation END,
+      priority = CASE WHEN moose.crawl_jobs.status IN ('completed','failed') OR
+        ($4 AND moose.crawl_jobs.webhook_url IS DISTINCT FROM EXCLUDED.webhook_url)
+        THEN EXCLUDED.priority ELSE GREATEST(moose.crawl_jobs.priority, EXCLUDED.priority) END,
       webhook_url = COALESCE(EXCLUDED.webhook_url, moose.crawl_jobs.webhook_url),
       status = CASE
         WHEN $4::boolean OR moose.crawl_jobs.status IN ('completed', 'failed') THEN 'pending'
@@ -123,4 +129,22 @@ export async function enqueueSubjectDiscovery(
 
   mooseEvents.emitQueueChanged();
   return { subject, enqueued: true };
+}
+
+// Match both subject and callback so a late promotion cannot affect a newer
+// dispatch. Never change lease, retry deadlines, progress or callback state.
+export async function promoteDiscoveries(jobs: { externalKey: string; webhookUrl: string; priority: number }[]) {
+  const result = await pool.query(`
+    WITH boosts AS (
+      SELECT "externalKey", "webhookUrl", MAX(priority) AS priority
+      FROM jsonb_to_recordset($1::jsonb) AS b("externalKey" text, "webhookUrl" text, priority int)
+      GROUP BY "externalKey", "webhookUrl"
+    )
+    UPDATE moose.crawl_jobs j SET priority = b.priority
+    FROM boosts b JOIN moose.subjects s ON s.external_key = b."externalKey"
+    WHERE j.subject_id = s.id AND j.webhook_url = b."webhookUrl"
+      AND j.status IN ('pending','processing') AND j.priority < b.priority
+  `, [JSON.stringify(jobs)]);
+  if (result.rowCount) mooseEvents.emitQueueChanged();
+  return result.rowCount ?? 0;
 }

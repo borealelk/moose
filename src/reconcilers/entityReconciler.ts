@@ -101,7 +101,9 @@ export function reconcileListings(
 
   const canonicalAlbums = new Map<string, CanonicalAlbumRef>();
 
-  for (const item of working) {
+  // Fill catalog fields in a stable authority order even if a storefront replied first.
+  const authority = (item: ResolvedListingInput) => item.resolver === 'coverart-vinyl' ? 2 : item.resolver === 'discogs' ? 1 : 0;
+  for (const item of [...working].sort((a, b) => authority(b) - authority(a))) {
     if (!isDiscographyListing(item)) continue;
     if (item.resolver === 'shopify') continue;
 
@@ -160,23 +162,9 @@ export function reconcileListings(
       const inferredTitle = inferAlbumTitleFromRaw(item.title);
       const inferredKey = normalizeText(inferredTitle);
 
-      // Find best matching canonical album (prefer longest matching canonical key)
-      let matched: CanonicalAlbumRef | null = null;
-      let bestLen = 0;
-      for (const ref of canonicalAlbums.values()) {
-        if (ref.key.length < 3) continue;
-        if (
-          rawNorm === ref.key ||
-          rawNorm.includes(ref.key) ||
-          inferredKey === ref.key ||
-          ref.key.includes(inferredKey)
-        ) {
-          if (ref.key.length > bestLen) {
-            matched = ref;
-            bestLen = ref.key.length;
-          }
-        }
-      }
+      // Substring matching can incorrectly transfer credits from a different album.
+      const declared = typeof meta.albumTitle === 'string' ? normalizeText(meta.albumTitle) : '';
+      const matched = canonicalAlbums.get(declared || inferredKey) ?? canonicalAlbums.get(rawNorm);
 
       if (matched) {
         const reconciledSources = Array.from(new Set([...matched.sources, item.resolver, 'ebay']));

@@ -1,7 +1,13 @@
+import { config } from '../config.js';
+import { advanceRelationships, type Graph } from './relationships.js';
+import { providerStep, type Lane } from './providerWork.js';
+import { collectCatalog, type CatalogRetries } from './catalog.js';
 import { webhookHeaders } from './webhook.js';
 import { getBlueprint } from '../blueprints/index.js';
 import { runRelevancePipeline } from '../classifiers/relevanceFilter.js';
 import { extractLatentObjectLeads } from '../extractors/latentExtractor.js';
+import { extractConnections } from '../extractors/connections.js';
+import { discoverStories } from '../resolvers/storyBooks.js';
 import { harvestMusicBrainz } from '../harvesters/musicbrainz.js';
 import { harvestRedditSignals } from '../harvesters/reddit.js';
 import { harvestShopifyStore } from '../harvesters/shopify.js';
@@ -14,7 +20,7 @@ import { resolveLiveShows } from '../resolvers/shows.js';
 import { resolveVinylListings } from '../resolvers/vinyl.js';
 import { pool } from './db.js';
 import { mooseEvents } from './queue.js';
-import { politeFetch } from './rateLimiter.js';
+import { politeFetch, withRequestScope } from './rateLimiter.js';
 import type {
   HarvesterResult,
   RawSignalInput,
@@ -30,6 +36,11 @@ const INTER_JOB_PAUSE_MS = 900;
 interface ClaimedCrawlJob {
   id: number;
   subject_id: string;
+  generation: string;
+  background: boolean;
+  research_pass: number;
+  research_at: Date | null;
+  catalog_retries: CatalogRetries;
   attempts: number;
   max_attempts: number;
   webhook_url: string | null;
@@ -38,32 +49,31 @@ interface ClaimedCrawlJob {
 
 let started = false;
 let stopping = false;
-let wakeFn: (() => void) | null = null;
+const sleepers = new Set<() => void>();
 
 export function wakeMooseWorker(): void {
-  if (wakeFn) {
-    const fn = wakeFn;
-    wakeFn = null;
-    fn();
-  }
+  for (const wake of sleepers) wake();
 }
 
 function sleepOrWake(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const t = setTimeout(() => {
-      wakeFn = null;
-      resolve();
-    }, ms);
-    wakeFn = () => {
-      clearTimeout(t);
+  return new Promise(resolve => {
+    const wake = () => {
+      clearTimeout(timer);
+      sleepers.delete(wake);
       resolve();
     };
+    const timer = setTimeout(wake, ms);
+    sleepers.add(wake);
   });
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+function withTimeout<T>(p: Promise<T>, controller: AbortController, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
+    const t = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${ms / 1000}s`);
+      controller.abort(err);
+      reject(err);
+    }, ms);
     p.then(
       (v) => {
         clearTimeout(t);
@@ -77,7 +87,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   });
 }
 
-async function claimNextJob(): Promise<ClaimedCrawlJob | null> {
+async function claimNextJob(background: boolean, lane: Lane): Promise<ClaimedCrawlJob | null> {
   await pool.query(
     `
     UPDATE moose.crawl_jobs
@@ -97,8 +107,24 @@ async function claimNextJob(): Promise<ClaimedCrawlJob | null> {
     WITH next_job AS (
       SELECT id
       FROM moose.crawl_jobs
-      WHERE status = 'pending' AND next_run_at <= NOW()
-      ORDER BY priority DESC, created_at ASC
+      WHERE status = 'pending' AND next_run_at <= NOW() AND background = $1
+        AND CASE
+          WHEN $2::text='research' THEN research_at <= now()
+          WHEN $2='catalog' THEN EXISTS (
+            SELECT 1 FROM jsonb_each(catalog_retries - 'artwork' - 'discogs' - 'relationships') r
+            WHERE (r.value->>'at')::bigint <= extract(epoch FROM now()) * 1000)
+          WHEN $2 IN ('artwork','discogs','relationships') THEN
+            (catalog_retries->$2->>'at')::bigint <= extract(epoch FROM now()) * 1000
+          ELSE TRUE END
+      -- Foreground uses strict priority. Background gets up to one minute
+      -- of head start, measured from when this lane actually became eligible.
+      ORDER BY CASE WHEN background THEN
+        GREATEST(next_run_at, CASE
+          WHEN $2='research' THEN research_at
+          WHEN $2 IN ('artwork','discogs','relationships')
+            THEN to_timestamp((catalog_retries->$2->>'at')::double precision / 1000)
+          ELSE next_run_at END) - INTERVAL '1 minute' * (priority / 100.0)
+        END, priority DESC, next_run_at, created_at, id
       FOR UPDATE SKIP LOCKED
       LIMIT 1
     ),
@@ -114,14 +140,14 @@ async function claimNextJob(): Promise<ClaimedCrawlJob | null> {
         updated_at = NOW()
       FROM next_job
       WHERE j.id = next_job.id
-      RETURNING j.id, j.subject_id, j.attempts, j.max_attempts, j.webhook_url
+      RETURNING j.id, j.subject_id, j.attempts, j.max_attempts, j.webhook_url, j.background, j.generation, j.research_pass, j.research_at, j.catalog_retries
     )
     SELECT
       u.id::int AS id,
       u.subject_id,
       u.attempts,
       u.max_attempts,
-      u.webhook_url,
+      u.webhook_url, u.background, u.generation, u.research_pass, u.research_at, u.catalog_retries,
       s.blueprint,
       s.external_key AS "externalKey",
       s.name,
@@ -132,14 +158,14 @@ async function claimNextJob(): Promise<ClaimedCrawlJob | null> {
       s.resolved_at AS "resolvedAt"
     FROM updated u
     JOIN moose.subjects s ON s.id = u.subject_id
-  `);
+  `, [background, lane]);
 
   const row = res.rows[0];
   if (!row) return null;
 
   return {
     id: row.id,
-    subject_id: row.subject_id,
+    research_at: row.research_at, catalog_retries: row.catalog_retries, subject_id: row.subject_id, background: row.background, research_pass: row.research_pass, generation: row.generation,
     attempts: row.attempts,
     max_attempts: row.max_attempts,
     webhook_url: row.webhook_url,
@@ -159,8 +185,8 @@ async function claimNextJob(): Promise<ClaimedCrawlJob | null> {
 
 async function setStage(job: ClaimedCrawlJob, stage: string): Promise<void> {
   await pool.query(
-    `UPDATE moose.crawl_jobs SET stage = $1, locked_at = NOW(), updated_at = NOW() WHERE id = $2`,
-    [stage, job.id],
+    `UPDATE moose.crawl_jobs SET stage = $1, locked_at = NOW(), updated_at = NOW() WHERE id = $2 AND generation = $3`,
+    [stage, job.id, job.generation],
   );
   mooseEvents.emitJob({
     jobId: job.id,
@@ -174,7 +200,35 @@ async function setStage(job: ClaimedCrawlJob, stage: string): Promise<void> {
   });
 }
 
-async function runDiscoveryPipeline(job: ClaimedCrawlJob): Promise<{
+function incremental(job: ClaimedCrawlJob) {
+  return !!getBlueprint(job.subject.blueprint).relationships &&
+    (job.webhook_url ? new URL(job.webhook_url).searchParams.get('updates') === 'incremental' : started);
+}
+
+async function deliver(job: ClaimedCrawlJob, event: string, metadata: Record<string, unknown>,
+  listings: ResolvedListingInput[]) {
+  if (!job.webhook_url) return;
+  const revision = incremental(job)
+    ? Number((await pool.query("SELECT nextval('moose.delivery_revision') AS revision")).rows[0].revision)
+    : undefined;
+  const body = JSON.stringify({
+    dispatchId: new URL(job.webhook_url).searchParams.get('dispatchId'),
+    event, revision, blueprint: job.subject.blueprint, externalKey: job.subject.externalKey,
+    name: job.subject.name, metadata, listings,
+  });
+  const preview = event === 'subject.preview';
+  const response = await politeFetch(job.webhook_url, {
+    provider: 'webhook', subjectId: job.subject.id, subjectName: job.subject.name,
+    method: 'POST', headers: webhookHeaders(body, process.env.MOOSE_WEBHOOK_SECRET), body,
+    timeoutMs: preview ? 2500 : 8000, maxAttempts: preview ? 1 : 2,
+  });
+  if (!response.ok) throw new Error('Webhook returned HTTP ' + response.status);
+}
+
+async function runDiscoveryPipeline(job: ClaimedCrawlJob, lane: Lane, signal: AbortSignal): Promise<{
+  retries: CatalogRetries;
+  researchDelay: number;
+  researchAt: Date | null;
   signalsFound: number;
   leadsFound: number;
   listingsFound: number;
@@ -188,9 +242,49 @@ async function runDiscoveryPipeline(job: ClaimedCrawlJob): Promise<{
   const allSignals: RawSignalInput[] = [];
   const allListings: ResolvedListingInput[] = [];
 
-  // Stage 1: Run Blueprint Harvesters in order (MusicBrainz -> Wikipedia -> Shopify -> Reddit -> YouTube)
-  await setStage(job, 'harvesting_signals');
+  const progressive = incremental(job);
+  const initial = progressive && !job.background && subject.blueprint === 'music-artist';
+  await setStage(job, job.background ? 'researching' : 'harvesting_signals');
+  let retries = { ...job.catalog_retries };
+  const auxiliary = lane === 'artwork' || lane === 'discogs';
+  const research = lane === 'combined' || lane === 'research';
+  if (auxiliary) {
+    const result = await providerStep(lane, subject, retries);
+    allSignals.push(...result.signals);
+    allListings.push(...result.listings);
+  }
+  const retrying = job.background && (lane === 'catalog' || lane === 'combined') &&
+    Object.entries(retries).some(([k, r]) => !['artwork', 'discogs', 'relationships'].includes(k) && r.at <= Date.now());
+  if (initial || retrying) {
+    const base = await collectCatalog({ progressive, subject, accumulatedMetadata: metadata, existingSignals: [] },
+      async (patch, listings) => {
+        if (!initial) return;
+        const accepted = runRelevancePipeline(listings, []).filter(j => j.judgment.keep).map(j => j.listing);
+        await deliver(job, 'subject.preview', patch, accepted);
+      }, undefined, initial ? undefined : retries);
+    retries = base.retries;
+    if (base.listings.some(item => item.resolver === 'coverart-vinyl')) {
+      retries.artwork = { at: Date.now(), attempts: 0 };
+    }
+    if (config.providers.discogsToken && base.metadata.discogsId &&
+        (initial || metadata.discogsId !== base.metadata.discogsId)) {
+      retries.discogs = { at: Date.now(), attempts: 0 };
+    }
+    metadata = base.metadata;
+    allSignals.push(...base.signals);
+    allListings.push(...base.listings);
+  }
+  const cached: RawSignalInput[] = [];
+  if (job.background && !auxiliary && subject.blueprint === 'music-artist') {
+    const rows = await pool.query<RawSignalInput>(
+      `SELECT source, signal_type AS "signalType", external_key AS "externalKey", title, content,
+              source_url AS "sourceUrl", payload FROM moose.raw_signals
+       WHERE subject_id = $1 AND expires_at > NOW() AND source IN ('wikipedia','musicbrainz','youtube','discogs','member-equipment','member-article')
+         AND signal_type NOT IN ('catalog_page','recording_page','article_page') ORDER BY fetched_at DESC, external_key`, [subject.id]);
+    cached.push(...rows.rows);
+  }
   for (const hName of blueprint.harvesters) {
+    if (!research || initial || (job.background && (job.research_pass > 0 || hName !== 'youtube' || cached.some(s => s.source === 'youtube')))) continue;
     let result: HarvesterResult | null = null;
     try {
       const ctx = { subject, accumulatedMetadata: metadata, existingSignals: allSignals };
@@ -211,6 +305,54 @@ async function runDiscoveryPipeline(job: ClaimedCrawlJob): Promise<{
       if (result.directListings?.length) allListings.push(...result.directListings);
     }
   }
+
+  let previous: RawSignalInput[] = [];
+  if ((blueprint.expand || blueprint.relationships) && !initial && !auxiliary) {
+    previous = (await pool.query<RawSignalInput>(
+      `SELECT source, signal_type AS "signalType", external_key AS "externalKey", title, content,
+              source_url AS "sourceUrl", payload
+       FROM moose.raw_signals WHERE subject_id = $1 AND expires_at > NOW()
+         AND ($2::boolean OR signal_type IN ('article_page','catalog_page','song_evidence','recording_page','relationship_graph'))
+       ORDER BY fetched_at DESC, external_key`, [subject.id, subject.blueprint !== 'music-artist'])).rows;
+    if (research && blueprint.expand) {
+      try {
+        allSignals.push(...await blueprint.expand({
+          subject, accumulatedMetadata: metadata, existingSignals: [...cached, ...allSignals],
+          identityRetryAt: retries.profile?.at,
+          refresh: job.background && job.research_pass === 0,
+        }, previous));
+      } catch (err) {
+        if (job.background) throw err;
+        console.warn('[moose:worker] Related subject lookup failed', err);
+      }
+    }
+  }
+
+  const following = lane === 'relationships';
+  if (following) delete retries.relationships;
+  const plan = blueprint.relationships;
+  if (plan && progressive && (research || following)) {
+    const identity = (s: RawSignalInput) => JSON.stringify([s.source, s.externalKey]);
+    const fresh = new Set(allSignals.map(identity));
+    const seeds = plan.seeds([...allSignals, ...cached,
+      ...previous.filter(s => s.signalType !== 'relationship_graph' && !fresh.has(identity(s)))], subject.name);
+    const prior = previous.find(s => s.signalType === 'relationship_graph');
+    const graph = (prior?.payload?.graph ?? {}) as Graph;
+    const result = await advanceRelationships(plan, seeds, graph, following);
+    if (plan.project) Object.assign(metadata, plan.project(result.paths));
+    if (Number.isFinite(result.next)) retries.relationships = { attempts: 0, at: result.next };
+    else delete retries.relationships;
+    if (following && (prior || seeds.length)) {
+      allSignals.push({ signalType: 'relationship_graph', source: 'relationships', externalKey: 'links-v1',
+        title: subject.name, content: '', payload: { graph: result.graph }, ttlDays: 14 });
+    }
+  }
+
+  // A forced refresh supersedes any earlier background pass for this subject.
+  signal.throwIfAborted();
+  const current = await pool.query(
+    'SELECT 1 FROM moose.crawl_jobs WHERE id = $1 AND generation = $2', [job.id, job.generation]);
+  if (!current.rowCount) throw Error('Discovery superseded');
 
   // Persist harvested signals
   for (const sig of allSignals) {
@@ -243,14 +385,22 @@ async function runDiscoveryPipeline(job: ClaimedCrawlJob): Promise<{
     );
   }
 
-  await pool.query(
-    `UPDATE moose.subjects SET enriched_metadata = $1::jsonb, harvested_at = NOW(), updated_at = NOW() WHERE id = $2`,
-    [JSON.stringify(metadata), subject.id],
-  );
+  // Retire the article-only cursor only after its successor is durable.
+  if (previous.some(s => s.signalType === 'catalog_page' && s.externalKey === 'article') &&
+      allSignals.some(s => s.signalType === 'catalog_page' && s.externalKey !== 'article')) {
+    await pool.query(
+      `DELETE FROM moose.raw_signals WHERE subject_id=$1 AND signal_type='catalog_page'
+       AND external_key='article' AND EXISTS (
+         SELECT 1 FROM moose.crawl_jobs WHERE id=$2 AND generation=$3)`,
+      [subject.id, job.id, job.generation]);
+  }
 
   // Stage 2: Distill Raw Signals → Latent Object Leads
   await setStage(job, 'extracting_leads');
-  const leads = await extractLatentObjectLeads(subject, allSignals, metadata, blueprint);
+  const firstPass = (research && job.research_pass === 0) || allSignals.some(s => s.source === 'musicbrainz' && s.signalType === 'entity_profile');
+  const leadSignals = [...(firstPass ? cached : []), ...allSignals].filter(s => s.signalType !== 'article_page' && s.signalType !== 'catalog_page' && s.signalType !== 'recording_page' && s.signalType !== 'relationship_graph');
+  const leads = auxiliary || following || initial || (!firstPass && !leadSignals.some(s => s.signalType !== 'song_evidence'))
+    ? [] : await extractLatentObjectLeads(subject, leadSignals, firstPass ? metadata : { ...metadata, members: [] }, blueprint);
 
   for (const lead of leads) {
     await pool.query(
@@ -306,8 +456,8 @@ async function runDiscoveryPipeline(job: ClaimedCrawlJob): Promise<{
 
   const [resolvedLeads, vinylListings, showListings] = await Promise.all([
     Promise.allSettled(leadPromises),
-    blueprint.includeVinyl ? resolveVinylListings(subject, metadata) : Promise.resolve([]),
-    blueprint.includeLiveShows ? resolveLiveShows(subject, metadata) : Promise.resolve([]),
+    !progressive && blueprint.includeVinyl ? resolveVinylListings(subject, metadata) : Promise.resolve([]),
+    !progressive && blueprint.includeLiveShows ? resolveLiveShows(subject, metadata) : Promise.resolve([]),
   ]);
 
   for (const res of resolvedLeads) {
@@ -316,6 +466,35 @@ async function runDiscoveryPipeline(job: ClaimedCrawlJob): Promise<{
     }
   }
   allListings.push(...vinylListings, ...showListings);
+
+  if (job.background) {
+    // Include cached evidence in curation only. Reads must not extend its expiration.
+    allSignals.push(...cached);
+  }
+  signal.throwIfAborted();
+  const newStories = allSignals.some(s => s.signalType === 'song_evidence' && s.content)
+    || allSignals.some(s => ['member-equipment','member-article','wikipedia'].includes(s.source) && s.signalType === 'lore_text' && !cached.includes(s));
+  const hasEvidence = newStories || allSignals.some(s => s.source === 'wikipedia' || s.source === 'member-equipment') ||
+    previous.some(s => s.signalType === 'song_evidence' && s.content);
+  if (!auxiliary && subject.blueprint === 'music-artist' && hasEvidence && (initial || following || firstPass || retrying || newStories || job.attempts > 1)) {
+    // Reuse live evidence without extending its expiry on every refresh.
+    const fresh = new Set(allSignals.map(s => s.externalKey));
+    const retained = previous.filter(s => ['song_evidence','relationship_graph'].includes(s.signalType) && !fresh.has(s.externalKey));
+    const albumRefs = job.background ? (await pool.query(
+      "SELECT metadata FROM moose.resolved_listings WHERE subject_id = $1 AND metadata ? 'albumTitle' AND expires_at > NOW()",
+      [subject.id])).rows : allListings;
+    const evidence = [...allSignals, ...retained];
+    const stories = initial ? extractConnections(subject.name, evidence,
+      Array.isArray(metadata.members) ? metadata.members.map(m => m.name).filter(Boolean) : [])
+      : await discoverStories(subject, evidence, metadata, albumRefs);
+    if (stories.length || !progressive || retrying) metadata.connections = stories;
+  }
+  signal.throwIfAborted();
+  await pool.query(
+    `UPDATE moose.subjects SET enriched_metadata = $1::jsonb, harvested_at = NOW(), updated_at = NOW() WHERE id = $2
+      AND EXISTS (SELECT 1 FROM moose.crawl_jobs WHERE subject_id = $2 AND generation = $3)`,
+    [JSON.stringify(metadata), subject.id, job.generation],
+  );
 
   // Stage 4: Reconcile & fuse multi-source listings using source-authority hierarchy
   await setStage(job, 'reconciling_entities');
@@ -333,11 +512,11 @@ async function runDiscoveryPipeline(job: ClaimedCrawlJob): Promise<{
 
   // Stage 5: Run Relevance Filter Classifiers before persisting & pushing to webhooks
   const judged = runRelevancePipeline(reconciledListings, leads);
-  const keptListings = judged.filter((j) => j.judgment.keep).map((j) => j.listing);
 
   const persistedListings: Array<ResolvedListingInput & { id?: string }> = [];
 
   for (const { listing: item, judgment } of judged) {
+    signal.throwIfAborted();
     const upserted = await pool.query(
       `
       INSERT INTO moose.resolved_listings (
@@ -410,8 +589,17 @@ async function runDiscoveryPipeline(job: ClaimedCrawlJob): Promise<{
     [subject.id],
   );
 
+  const delays = Object.values(retries).map(r => Math.max(1, Math.ceil((r.at - Date.now()) / 1000)));
+  const songDelay = initial ? 1 : Number(allSignals.find(s => s.signalType === 'catalog_page')?.payload?.delaySeconds ?? 0);
+  let researchAt = research ? (songDelay > 0 ? new Date(Date.now() + songDelay * 1000) : null) : job.research_at;
+  if (!research && (allSignals.some(s => s.signalType === 'tracklist' || s.signalType === 'article_page') ||
+      (retrying && metadata.musicbrainzId !== subject.enrichedMetadata.musicbrainzId))) {
+    researchAt = researchAt && researchAt.getTime() < Date.now() ? researchAt : new Date();
+  }
+  if (researchAt) delays.push(Math.max(1, Math.ceil((researchAt.getTime() - Date.now()) / 1000)));
   return {
-    signalsFound: allSignals.length,
+    retries, researchAt, researchDelay: delays.length ? Math.min(...delays) : 0,
+    signalsFound: allSignals.length - cached.length,
     leadsFound: leads.length,
     listingsFound: persistedListings.length,
     metadata,
@@ -419,8 +607,8 @@ async function runDiscoveryPipeline(job: ClaimedCrawlJob): Promise<{
   };
 }
 
-export async function processNextMooseJob(): Promise<boolean> {
-  const job = await claimNextJob();
+export async function processNextMooseJob(background = false, lane: Lane = 'combined'): Promise<boolean> {
+  const job = await claimNextJob(background, lane);
   if (!job) return false;
 
   console.log(
@@ -428,50 +616,41 @@ export async function processNextMooseJob(): Promise<boolean> {
   );
 
   try {
+    const controller = new AbortController();
     const out = await withTimeout(
-      runDiscoveryPipeline(job),
+      withRequestScope(controller.signal, job.background, () => runDiscoveryPipeline(job, lane, controller.signal)),
+      controller,
       JOB_WATCHDOG_MS,
       `Moose job ${job.subject.name}`,
     );
 
-    if (job.webhook_url) {
-      const body = JSON.stringify({
-        dispatchId: new URL(job.webhook_url).searchParams.get('dispatchId'),
-        event: 'subject.discovered',
-        blueprint: job.subject.blueprint,
-        externalKey: job.subject.externalKey,
-        name: job.subject.name,
-        metadata: out.metadata,
-        listings: out.listings,
-      });
-      const response = await politeFetch(job.webhook_url, {
-        provider: 'webhook',
-        subjectId: job.subject.id,
-        subjectName: job.subject.name,
-        method: 'POST',
-        headers: webhookHeaders(body, process.env.MOOSE_WEBHOOK_SECRET),
-        body,
-        timeoutMs: 8000,
-        maxAttempts: 2,
-      });
-      if (!response.ok) throw new Error('Webhook returned HTTP ' + response.status);
+    const changed = JSON.stringify(out.metadata) !== JSON.stringify(job.subject.enrichedMetadata);
+    if (!job.background || changed || out.listings.length || job.attempts > 1) {
+      await deliver(job, job.background ? 'subject.enriched' : 'subject.discovered',
+        out.metadata, out.listings);
     }
 
+    const more = incremental(job) && out.researchDelay > 0;
     await pool.query(
       `
       UPDATE moose.crawl_jobs
       SET
-        status = 'completed',
-        stage = 'done',
-        signals_found = $1,
-        leads_found = $2,
-        listings_found = $3,
+        status = CASE WHEN $6 THEN 'pending' ELSE 'completed' END,
+        stage = CASE WHEN $6 THEN 'research_queued' ELSE 'done' END,
+        research_at = $10,
+        research_pass = CASE WHEN background THEN research_pass + $11::integer ELSE 0 END,
+        catalog_retries = $9::jsonb, background = $6, attempts = CASE WHEN $6 THEN 0 ELSE attempts END,
+        next_run_at = NOW() + $8::int * INTERVAL '1 second',
+        signals_found = $1 + CASE WHEN background THEN signals_found ELSE 0 END,
+        leads_found = $2 + CASE WHEN background THEN leads_found ELSE 0 END,
+        listings_found = $3 + CASE WHEN background THEN listings_found ELSE 0 END,
         locked_at = NULL,
-        finished_at = NOW(),
+        finished_at = CASE WHEN $6 THEN NULL ELSE NOW() END,
         updated_at = NOW()
-      WHERE id = $4 AND webhook_url IS NOT DISTINCT FROM $5
+      WHERE id = $4 AND webhook_url IS NOT DISTINCT FROM $5 AND generation = $7
       `,
-      [out.signalsFound, out.leadsFound, out.listingsFound, job.id, job.webhook_url],
+      [out.signalsFound, out.leadsFound, out.listingsFound, job.id, job.webhook_url, more, job.generation, out.researchDelay, JSON.stringify(out.retries), out.researchAt,
+        Number(lane === 'research' || lane === 'combined')],
     );
 
     console.log(
@@ -484,8 +663,8 @@ export async function processNextMooseJob(): Promise<boolean> {
       externalKey: job.subject.externalKey,
       blueprint: job.subject.blueprint,
       name: job.subject.name,
-      status: 'completed',
-      stage: 'done',
+      status: more ? 'pending' : 'completed',
+      stage: more ? 'research_queued' : 'done',
       signalsFound: out.signalsFound,
       leadsFound: out.leadsFound,
       listingsFound: out.listingsFound,
@@ -508,7 +687,7 @@ export async function processNextMooseJob(): Promise<boolean> {
         next_run_at = CASE WHEN $4::boolean THEN NOW() + ($5 || ' minutes')::interval ELSE next_run_at END,
         finished_at = CASE WHEN $4::boolean THEN NULL ELSE NOW() END,
         updated_at = NOW()
-      WHERE id = $6 AND webhook_url IS NOT DISTINCT FROM $7
+      WHERE id = $6 AND webhook_url IS NOT DISTINCT FROM $7 AND generation = $8
       `,
       [
         retry ? 'pending' : 'failed',
@@ -516,7 +695,7 @@ export async function processNextMooseJob(): Promise<boolean> {
         message.slice(0, 500),
         retry,
         String(backoffMins),
-        job.id, job.webhook_url,
+        job.id, job.webhook_url, job.generation,
       ],
     );
 
@@ -545,11 +724,13 @@ export function startMooseWorker(): void {
   mooseEvents.on('queue:changed', () => wakeMooseWorker());
   console.log('[moose:worker] Background latent-object worker started.');
 
-  void (async () => {
+  for (const lane of ['combined', 'combined', 'catalog', 'research', 'artwork', 'discogs', 'relationships'] as const) void (async () => {
+    const background = lane !== 'combined';
     while (!stopping) {
       try {
-        const worked = await processNextMooseJob();
-        if (!worked) await sleepOrWake(IDLE_POLL_MS);
+        const worked = await processNextMooseJob(background, lane);
+        if (!worked && background) await new Promise(resolve => setTimeout(resolve, IDLE_POLL_MS));
+        else if (!worked) await sleepOrWake(IDLE_POLL_MS);
       } catch (err) {
         console.error('[moose:worker] Loop error:', err);
         await sleepOrWake(IDLE_POLL_MS);

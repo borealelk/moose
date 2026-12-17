@@ -29,6 +29,12 @@ export interface RawSignalInput {
   signalType:
     | 'entity_profile'
     | 'member_roster'
+    | 'relationship_graph'
+    | 'tracklist'
+    | 'article_page'
+    | 'catalog_page'
+    | 'recording_page'
+    | 'song_evidence'
     | 'lore_text'
     | 'community_thread'
     | 'video_clue'
@@ -87,6 +93,10 @@ export interface ResolvedListingInput {
 }
 
 export interface HarvestContext {
+  /** First background pass after a new root discovery. */
+  progressive?: boolean;
+  refresh?: boolean;
+  identityRetryAt?: number;
   subject: SubjectRecord;
   accumulatedMetadata: Record<string, unknown>;
   existingSignals: RawSignalInput[];
@@ -109,6 +119,8 @@ export interface DiscoveryBlueprint {
   extractionHint: string;
   /** Ordered list of harvester names to run for this blueprint */
   harvesters: Array<'musicbrainz' | 'wikipedia' | 'shopify' | 'reddit' | 'youtube'>;
+  relationships?: import('./relationships.js').RelationshipPlan;
+  expand?: (ctx: HarvestContext, previous: RawSignalInput[]) => Promise<RawSignalInput[]>;
   /** Whether to also run live event/show resolution */
   includeLiveShows: boolean;
   /** Whether to also run physical vinyl/release resolution */

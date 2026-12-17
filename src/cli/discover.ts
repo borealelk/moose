@@ -10,6 +10,7 @@ import type {
 } from '../core/types.js';
 import { processNextMooseJob } from '../core/worker.js';
 import { extractLatentObjectLeads } from '../extractors/latentExtractor.js';
+import { discoverStories } from '../resolvers/storyBooks.js';
 import { harvestMusicBrainz } from '../harvesters/musicbrainz.js';
 import { harvestRedditSignals } from '../harvesters/reddit.js';
 import { harvestShopifyStore } from '../harvesters/shopify.js';
@@ -60,6 +61,10 @@ async function runDryRun(name: string, blueprintName: string): Promise<void> {
     }
   }
 
+  if (blueprint.expand) {
+    signals.push(...await blueprint.expand({ subject, accumulatedMetadata: metadata, existingSignals: signals }, []));
+  }
+
   console.log(`  Harvested ${signals.length} raw signal(s).`);
 
   const leads = await extractLatentObjectLeads(subject, signals, metadata, blueprint);
@@ -81,6 +86,11 @@ async function runDryRun(name: string, blueprintName: string): Promise<void> {
   if (blueprint.includeVinyl) listings.push(...(await resolveVinylListings(subject, metadata)));
   if (blueprint.includeLiveShows) listings.push(...(await resolveLiveShows(subject, metadata)));
 
+  if (subject.blueprint === 'music-artist') {
+    for (const story of await discoverStories(subject, signals, metadata, listings)) {
+      console.log('  Deep cut:', story.title, story.story, story.sourceUrl, story.edition ?? '');
+    }
+  }
   const { listings: reconciled, stats } = reconcileListings(listings, {
     subject,
     metadata,

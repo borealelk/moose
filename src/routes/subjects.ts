@@ -1,13 +1,27 @@
 import { Router } from 'express';
 import { listBlueprints } from '../blueprints/index.js';
 import { pool } from '../core/db.js';
-import { enqueueSubjectDiscovery, type DiscoverSubjectInput } from '../core/queue.js';
+import { enqueueSubjectDiscovery, promoteDiscoveries, type DiscoverSubjectInput } from '../core/queue.js';
 import { wakeMooseWorker } from '../core/worker.js';
 
 export const subjectsRouter = Router();
 
 subjectsRouter.get('/blueprints', (_req, res) => {
   res.json({ blueprints: listBlueprints() });
+});
+
+subjectsRouter.post('/subjects/prioritize', async (req, res, next) => {
+  try {
+    const jobs = req.body?.jobs;
+    if (!Array.isArray(jobs) || !jobs.length || jobs.length > 50 ||
+        jobs.some(j => typeof j?.externalKey !== 'string' || !j.externalKey ||
+          typeof j.webhookUrl !== 'string' || !j.webhookUrl ||
+          !Number.isInteger(j.priority) || j.priority < 1 || j.priority > 100)) {
+      res.status(400).json({ error: 'Expected 1–50 jobs with externalKey, webhookUrl and priority (1–100).' });
+      return;
+    }
+    res.json({ promoted: await promoteDiscoveries(jobs) });
+  } catch (err) { next(err); }
 });
 
 // Enqueue one subject or a batch of subjects for latent object discovery

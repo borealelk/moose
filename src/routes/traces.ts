@@ -1,7 +1,13 @@
 import { Router } from 'express';
+import { providerRates } from '../core/rateLimiter.js';
 import { pool } from '../core/db.js';
 
 export const tracesRouter = Router();
+
+tracesRouter.get('/rates', async (_req, res, next) => {
+  try { res.set('Cache-Control', 'no-store').json({ providers: await providerRates() }); }
+  catch (err) { next(err); }
+});
 
 tracesRouter.get('/traces', async (req, res, next) => {
   try {

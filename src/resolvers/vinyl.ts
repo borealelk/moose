@@ -1,3 +1,4 @@
+import { publicJson } from '../core/publicJson.js';
 import { config } from '../config.js';
 import { politeFetch } from '../core/rateLimiter.js';
 import type { ResolvedListingInput, SubjectRecord } from '../core/types.js';
@@ -20,15 +21,16 @@ interface MbReleaseGroup {
   'first-release-date'?: string;
 }
 
-async function resolveCoverArtUrl(rgId: string): Promise<string | null> {
+export async function resolveCoverArtUrl(rgId: string, deadline: number, retry = false): Promise<string | null> {
   try {
-    const res = await fetch(`https://coverartarchive.org/release-group/${rgId}/front-500`, {
+    const res = await politeFetch(`https://coverartarchive.org/release-group/${rgId}/front-500`, {
       method: 'HEAD',
-      redirect: 'follow',
-      signal: AbortSignal.timeout(4500),
+      provider: 'coverart', deadline, timeoutMs: 4500, maxAttempts: 1,
     });
-    return res.ok ? res.url : null;
-  } catch {
+    if (retry && (res.status === 429 || res.status >= 500)) throw Error('Artwork HTTP ' + res.status);
+    return res.ok ? res.finalUrl ?? null : null;
+  } catch (err) {
+    if (retry) throw err;
     return null;
   }
 }
@@ -48,6 +50,7 @@ function buildEbayUsedUrl(artistName: string, albumTitle: string): string {
 export async function resolveVinylListings(
   subject: SubjectRecord,
   metadata: Record<string, unknown>,
+  onCatalog?: (items: ResolvedListingInput[]) => void,
 ): Promise<ResolvedListingInput[]> {
   const listings: ResolvedListingInput[] = [];
 
@@ -57,7 +60,7 @@ export async function resolveVinylListings(
   const mbid = typeof metadata.musicbrainzId === 'string' ? metadata.musicbrainzId : null;
   if (mbid) {
     try {
-      const rgRes = await politeFetch(
+      const rgRes = await publicJson(
         `https://musicbrainz.org/ws/2/release-group?artist=${encodeURIComponent(
           mbid,
         )}&type=album&limit=50&fmt=json`,
@@ -66,7 +69,7 @@ export async function resolveVinylListings(
           subjectId: subject.id,
           subjectName: subject.name,
           timeoutMs: 8500,
-        },
+        }, d => Array.isArray(d['release-groups']),
       );
 
       if (rgRes.ok) {
@@ -83,20 +86,7 @@ export async function resolveVinylListings(
           )
           .slice(0, 20);
 
-        // Fetch Cover Art Archive thumbnails in small parallel batches of 4
-        const covers = new Map<string, string | null>();
-        for (let i = 0; i < studioAlbums.length; i += 4) {
-          const batch = studioAlbums.slice(i, i + 4);
-          const results = await Promise.all(
-            batch.map(async (album) => [album.id, await resolveCoverArtUrl(album.id)] as const),
-          );
-          for (const [id, url] of results) {
-            covers.set(id, url);
-          }
-        }
-
         for (const album of studioAlbums) {
-          const coverUrl = covers.get(album.id) ?? null;
           const year = album['first-release-date']?.slice(0, 4) ?? '';
           const discogsUrl = buildDiscogsUsedUrl(subject.name, album.title);
           const ebayUrl = buildEbayUsedUrl(subject.name, album.title);
@@ -108,10 +98,10 @@ export async function resolveVinylListings(
             title: album.title,
             subtitle: [year, 'Studio Album'].filter(Boolean).join(' · '),
             whyItMatters: `Studio album by ${subject.name}${year ? ` (${year})` : ''}. Find vinyl pressings, CDs, and out-of-print editions via Discogs or eBay.`,
-            imageUrl: coverUrl,
+            imageUrl: null,
             buyUrl: discogsUrl,
             ctaLabel: 'Find on Discogs',
-            qualityScore: coverUrl ? 84 : 74,
+            qualityScore: 74,
             metadata: {
               itemKind: 'discography',
               albumTitle: album.title,
@@ -125,14 +115,27 @@ export async function resolveVinylListings(
             ttlHours: 168,
           });
         }
+        if (listings.length) onCatalog?.(listings.map(item => ({ ...item })));
+        // Incremental requests schedule artwork after initial delivery.
+        if (onCatalog) return listings;
+        const coverDeadline = Date.now() + 22500;
+        for (let i = 0; i < studioAlbums.length && Date.now() < coverDeadline; i += 4) {
+          await Promise.all(studioAlbums.slice(i, i + 4).map(async (album, index) => {
+            const image = await resolveCoverArtUrl(album.id, coverDeadline);
+            if (image) {
+              listings[i + index].imageUrl = image;
+              listings[i + index].qualityScore = 84;
+            }
+          }));
+        }
       }
-    } catch {
-      // Non-fatal
+    } catch (error) {
+      if (onCatalog) throw error;
     }
   }
 
   // 2. Fallback to Discogs API if MusicBrainz returned no albums and DISCOGS_TOKEN is set
-  if (listings.length === 0 && config.providers.discogsToken) {
+  if (!onCatalog && listings.length === 0 && config.providers.discogsToken) {
     try {
       const params = new URLSearchParams({
         artist: subject.name,

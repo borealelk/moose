@@ -9,7 +9,17 @@ function readEnv(name: string, fallback = ''): string {
   return process.env[name]?.trim() || fallback;
 }
 
-export type LlmProviderMode = 'auto' | 'ollama' | 'openai' | 'gemini' | 'none';
+export type LlmProviderMode = 'ollama' | 'openai' | 'gemini' | 'none';
+
+// Credentials may be inherited from the shell. Only a named provider opts in.
+export function providerMode(value?: string): LlmProviderMode {
+  switch (value?.trim()) {
+    case 'ollama': return 'ollama';
+    case 'openai': return 'openai';
+    case 'gemini': return 'gemini';
+    default: return 'none';
+  }
+}
 
 export const config = {
   port: Number(readEnv('PORT', '4100')),
@@ -20,7 +30,7 @@ export const config = {
   ),
   userAgent: 'Moose/0.2.0 (Boreal Elk Latent Discovery Engine; contact@borealelk.dev)',
   llm: {
-    provider: readEnv('LLM_PROVIDER', 'auto') as LlmProviderMode,
+    provider: providerMode(process.env.LLM_PROVIDER),
     ollamaBaseUrl: readEnv('OLLAMA_BASE_URL', 'http://127.0.0.1:11434'),
     ollamaModel: readEnv('OLLAMA_MODEL'),
     openaiBaseUrl: readEnv('OPENAI_BASE_URL', 'https://api.openai.com/v1'),
@@ -30,6 +40,7 @@ export const config = {
     geminiModel: readEnv('GEMINI_MODEL', 'gemini-2.5-flash'),
   },
   providers: {
+    geniusAccessToken: readEnv('GENIUS_ACCESS_TOKEN'),
     youtubeApiKey: readEnv('YOUTUBE_API_KEY'),
     discogsToken: readEnv('DISCOGS_TOKEN'),
     ticketmasterApiKey: readEnv('TICKETMASTER_API_KEY'),
@@ -43,10 +54,6 @@ export function resolveActiveLlmProvider(): 'ollama' | 'openai' | 'gemini' | 'no
   if (mode === 'openai') return config.llm.openaiApiKey ? 'openai' : 'none';
   if (mode === 'gemini') return config.llm.geminiApiKey ? 'gemini' : 'none';
 
-  // auto mode: prefer local Ollama -> OpenAI-compatible -> Gemini -> none
-  if (config.llm.ollamaModel) return 'ollama';
-  if (config.llm.openaiApiKey) return 'openai';
-  if (config.llm.geminiApiKey) return 'gemini';
   return 'none';
 }
 
@@ -58,6 +65,7 @@ export function getProviderCapabilities() {
     musicbrainz: true,
     reverb: true,
     openLibrary: true,
+    genius: Boolean(config.providers.geniusAccessToken),
     youtube: Boolean(config.providers.youtubeApiKey),
     llmExtractor: resolveActiveLlmProvider(),
     discogs: Boolean(config.providers.discogsToken),

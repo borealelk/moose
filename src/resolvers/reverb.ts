@@ -39,26 +39,38 @@ function getPhoto(photos?: ReverbPhoto[]): string | null {
   return first?.full?.href ?? first?.large_crop?.href ?? null;
 }
 
-function matchesLeadText(title: string, make: string | undefined, lead: ObjectLeadInput): boolean {
-  const hay = `${title} ${make ?? ''}`.toLowerCase();
-  if (GEAR_NOISE_RE.test(hay)) return false;
+function words(text: string): string[] {
+  return text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
 
+export function matchesLeadText(title: string, make: string | undefined, lead: ObjectLeadInput): boolean {
+  const hay = title + ' ' + (make ?? '');
+  if (GEAR_NOISE_RE.test(hay)) return false;
+  const tokens = words(hay);
   if (lead.associatedPerson) {
-    const parts = lead.associatedPerson.toLowerCase().trim().split(/\s+/);
-    const lastName = parts[parts.length - 1];
-    if (lastName && lastName.length >= 4 && !hay.includes(lastName)) {
-      return false;
-    }
-    return true;
+    // A surname alone can match unrelated product lines, e.g. Fender Champion.
+    const name = words(lead.associatedPerson);
+    return name.length >= 2 && (' ' + tokens.join(' ') + ' ').includes(' ' + name.join(' ') + ' ');
   }
 
-  const tokens = lead.searchQuery
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 3 && t !== 'signature');
-  if (tokens.length === 0) return false;
-  const hits = tokens.filter((t) => hay.includes(t)).length;
-  return hits >= Math.max(1, Math.ceil(tokens.length * 0.5));
+  const query = words(lead.searchQuery).filter(t => t !== 'signature');
+  const [brand, ...model] = query;
+  if (!brand || !tokens.includes(brand) || model.length === 0) return false;
+  // Ignore punctuation in model codes (WH-10 vs WH10V3) but require the model,
+  // rather than accepting any product from the same manufacturer.
+  const code = model.join('');
+  if (/\d/.test(code)) {
+    for (let i = 0; i < tokens.length; i++) {
+      let candidate = '';
+      for (let j = i; j < tokens.length && candidate.length < code.length; j++) {
+        candidate += tokens[j];
+        if (candidate === code || (candidate.startsWith(code) && /^v\d+$/.test(candidate.slice(code.length)))) {
+          return true;
+        }
+      }
+    }
+  }
+  return model.every(t => tokens.includes(t));
 }
 
 function buildReverbSearchUrl(query: string): string {

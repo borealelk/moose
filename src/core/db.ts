@@ -15,6 +15,13 @@ const SCHEMA_SQL = `
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE SCHEMA IF NOT EXISTS moose;
 
+CREATE TABLE IF NOT EXISTS moose.provider_budgets (
+  provider TEXT PRIMARY KEY,
+  state JSONB NOT NULL DEFAULT '{}',
+  lease UUID,
+  lease_until TIMESTAMPTZ
+);
+
 CREATE TABLE IF NOT EXISTS moose.subjects (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   blueprint TEXT NOT NULL DEFAULT 'generic',
@@ -123,6 +130,20 @@ CREATE TABLE IF NOT EXISTS moose.crawl_jobs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE moose.crawl_jobs ADD COLUMN IF NOT EXISTS background BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS moose.provider_cache (
+  provider TEXT NOT NULL, resource TEXT NOT NULL, value JSONB NOT NULL,
+  fetched_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY(provider, resource)
+);
+CREATE INDEX IF NOT EXISTS provider_cache_expiry ON moose.provider_cache(expires_at);
+DELETE FROM moose.provider_cache WHERE expires_at <= now();
+ALTER TABLE moose.crawl_jobs ADD COLUMN IF NOT EXISTS research_at TIMESTAMPTZ DEFAULT now();
+ALTER TABLE moose.crawl_jobs ADD COLUMN IF NOT EXISTS catalog_retries JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE moose.crawl_jobs ADD COLUMN IF NOT EXISTS research_pass INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE moose.crawl_jobs ADD COLUMN IF NOT EXISTS generation UUID NOT NULL DEFAULT gen_random_uuid();
+CREATE SEQUENCE IF NOT EXISTS moose.delivery_revision;
 
 CREATE INDEX IF NOT EXISTS idx_moose_crawl_jobs_claim
   ON moose.crawl_jobs(status, next_run_at, priority DESC, created_at ASC);

@@ -1,4 +1,4 @@
-import { politeFetch } from '../core/rateLimiter.js';
+import { publicJson } from '../core/publicJson.js';
 import type { HarvestContext, HarvesterResult, RawSignalInput } from '../core/types.js';
 
 const MB_BASE = 'https://musicbrainz.org/ws/2';
@@ -37,14 +37,20 @@ export async function harvestMusicBrainz(ctx: HarvestContext): Promise<Harvester
       ? subject.context.spotifyArtistId
       : null;
 
-  let mbid: string | null = null;
+  const hint = ctx.accumulatedMetadata.wikidataIdentity as { spotify?: string; musicbrainzId?: string } | undefined;
+  const candidate = spotifyArtistId && hint?.spotify === spotifyArtistId ? hint.musicbrainzId : undefined;
+  let mbid: string | null = candidate ?? null;
 
   // 1. Exact URL relation lookup when Spotify Artist ID is known
-  if (spotifyArtistId) {
+  if (spotifyArtistId && !mbid) {
     const resource = `https://open.spotify.com/artist/${spotifyArtistId}`;
-    const urlRes = await politeFetch(
+    const urlRes = await publicJson(
       `${MB_BASE}/url?resource=${encodeURIComponent(resource)}&inc=artist-rels&fmt=json`,
-      { provider: 'musicbrainz', ...trace },
+      { provider: 'musicbrainz', ...trace }, d => Array.isArray(d.relations),
+      // A missing URL relation still permits name search. Only a confirmed
+      // JSON response from this endpoint counts as an empty relation list.
+      { days: 1, missing: data => (data as { error?: string } | null)?.error === 'Not Found'
+        ? { relations: [] } : null },
     );
     if (urlRes.ok) {
       const json = JSON.parse(urlRes.bodyText) as {
@@ -59,9 +65,9 @@ export async function harvestMusicBrainz(ctx: HarvestContext): Promise<Harvester
   // 2. Fallback to artist search
   if (!mbid) {
     const escaped = subject.name.replace(/"/g, '\\"');
-    const searchRes = await politeFetch(
+    const searchRes = await publicJson(
       `${MB_BASE}/artist?query=${encodeURIComponent(`artist:"${escaped}"`)}&fmt=json&limit=5`,
-      { provider: 'musicbrainz', ...trace },
+      { provider: 'musicbrainz', ...trace }, d => Array.isArray(d.artists),
     );
     if (searchRes.ok) {
       const json = JSON.parse(searchRes.bodyText) as {
@@ -85,13 +91,18 @@ export async function harvestMusicBrainz(ctx: HarvestContext): Promise<Harvester
 
   if (!mbid) return { signals: [] };
 
-  const detailRes = await politeFetch(
+  const detailRes = await publicJson(
     `${MB_BASE}/artist/${encodeURIComponent(mbid)}?inc=url-rels+artist-rels+genres+tags&fmt=json`,
-    { provider: 'musicbrainz', ...trace },
+    { provider: 'musicbrainz', ...trace }, d => d.id === mbid && !!d.name,
   );
-  if (!detailRes.ok) return { signals: [] };
-
-  const detail = JSON.parse(detailRes.bodyText) as MbArtistDetail;
+  const detail = detailRes.ok ? JSON.parse(detailRes.bodyText) as MbArtistDetail : null;
+  // A crosswalk is only a hint. Require MusicBrainz to confirm the external
+  // identity before skipping URL resolution and name search.
+  if (candidate && !detail?.relations?.some(r =>
+    r.url?.resource === 'https://open.spotify.com/artist/' + spotifyArtistId)) {
+    return harvestMusicBrainz({ ...ctx, accumulatedMetadata: { ...ctx.accumulatedMetadata, wikidataIdentity: undefined } });
+  }
+  if (!detail) return { signals: [] };
 
   // Deduplicate members across multi-tenure / multi-instrument relations
   const memberMap = new Map<

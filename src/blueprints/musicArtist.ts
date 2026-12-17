@@ -1,3 +1,5 @@
+import { musicRelationships } from './musicRelationships.js';
+import { expandArtist } from '../harvesters/artistGraph.js';
 import type { DiscoveryBlueprint } from '../core/types.js';
 
 export const musicArtistBlueprint: DiscoveryBlueprint = {
@@ -5,6 +7,8 @@ export const musicArtistBlueprint: DiscoveryBlueprint = {
   description:
     'Discovers band-member instruments/rigs, music-video outfits & props, referenced books, collector vinyl, official Shopify merch drops, and live tour dates.',
   harvesters: ['musicbrainz', 'wikipedia', 'shopify', 'youtube'],
+  expand: expandArtist,
+  relationships: musicRelationships,
   includeLiveShows: true,
   includeVinyl: true,
   redditSearchQueries: (subject) => [
