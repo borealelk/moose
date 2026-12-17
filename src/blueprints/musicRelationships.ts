@@ -91,12 +91,15 @@ export const musicRelationships: RelationshipPlan = {
 
 export function recordStories(paths: Route[]): Connection[] {
   const stories: Connection[] = [];
+  const seenTargets = new Set<string>();
   for (const { root, links } of paths) {
     const last = links.at(-1);
     if (last?.relation !== 'appears_on' || links.length < 2 || !last.target.facts) continue;
     const { performer, format, year } = last.target.facts;
     const album = last.target.label;
     const recording = links[links.length - 2].target;
+    const targetKey = recording.id + ':' + last.target.id;
+    if (seenTargets.has(targetKey)) continue;
     const parts = links.slice(0, -1).map((edge, i) => {
       const song = i ? links[i - 1].target.label : root.label;
       return '“' + song + '” ' + (edge.relation === 'samples' ? 'samples' : 'is a remix of') +
@@ -104,6 +107,7 @@ export function recordStories(paths: Route[]): Connection[] {
     });
     const story = parts.join(' ') + ' Find the recording by ' + performer + ' on ' + album + ' (' + year + ', ' + format + ').';
     if (story.length > 600) continue;
+    seenTargets.add(targetKey);
     stories.push({ kind: links[0].relation === 'samples' ? 'Samples' : 'Remixes',
       title: 'Inside “' + root.label + '”', song: root.label, story, sourceUrl: links[0].evidence,
       record: { recordingId: recording.id, releaseId: last.target.id, performer, album, format, year } });

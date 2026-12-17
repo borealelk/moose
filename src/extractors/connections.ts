@@ -12,6 +12,7 @@ export interface Connection {
   song?: string;
   film?: { title: string; year: string; page: string; usage: 'film' | 'soundtrack' | 'trailer' | 'created_for' | 'scored' };
   instrument?: { member: string; model: string };
+  project?: { member: string; name: string; relation: 'formed' | 'joined' };
   record?: { recordingId: string; releaseId: string; performer: string; album: string; format: string; year: string };
   evidenceTier?: 'secondary';
   corroborated?: boolean;
@@ -245,5 +246,5 @@ export function extractConnections(artist: string, signals: RawSignalInput[], me
   for (const [id, entry] of inferred) {
     if (!found.has(id)) found.set(id, entry);
   }
-  return [...found.values()].slice(0, 3);
+  return [...found.values()];
 }

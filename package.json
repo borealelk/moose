@@ -17,6 +17,7 @@
     "discover:song": "tsx src/cli/discoverSong.ts",
     "discover": "tsx src/cli/discover.ts",
     "culture:replay": "tsx src/cli/replayCulture.ts",
+    "eval:discovery": "tsx src/cli/evalDiscovery.ts",
     "relationships:replay": "tsx src/cli/replayRelationships.ts",
     "relationships:review": "tsx src/cli/reviewRelationships.ts",
     "dataset:export": "tsx src/cli/exportDataset.ts",

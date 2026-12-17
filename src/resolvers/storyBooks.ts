@@ -20,11 +20,10 @@ export async function resolveStoryBooks(stories: Connection[], ctx: Context, req
   }));
 }
 
-export async function discoverStories(subject: SubjectRecord, signals: RawSignalInput[],
-  metadata: Record<string, unknown>, listings: ResolvedListingInput[]) {
+export function selectStories(subject: Pick<SubjectRecord, 'name'>, signals: RawSignalInput[],
+  metadata: Record<string, unknown>) {
   const members = Array.isArray(metadata.members)
-    ? metadata.members.map(m => m?.name).filter(n => typeof n === 'string') : [];
-  const albums = listings.map(l => l.metadata?.albumTitle).filter((a): a is string => typeof a === 'string');
+    ? metadata.members.map(m => m?.name).filter((n): n is string => typeof n === 'string') : [];
   const artistStories = extractConnections(subject.name, signals, members);
   const graph = signals.find(s => s.signalType === 'relationship_graph')?.payload?.graph as Graph | undefined;
   const paths = walk(musicRelationships, musicRelationships.seeds(signals, subject.name), graph ?? {}).paths;
@@ -62,12 +61,19 @@ export async function discoverStories(subject: SubjectRecord, signals: RawSignal
       : 'story:' + normalize(story.story);
     if (!unique.has(key)) unique.set(key, story);
   }
-  const selected = [...unique.values()].slice(0, 3);
+  const allUnique = [...unique.values()];
+  return { selected: allUnique, allUnique, paths, members };
+}
+
+export async function discoverStories(subject: SubjectRecord, signals: RawSignalInput[],
+  metadata: Record<string, unknown>, listings: ResolvedListingInput[]) {
+  const albums = listings.map(l => l.metadata?.albumTitle).filter((a): a is string => typeof a === 'string');
+  const { selected, paths, members } = selectStories(subject, signals, metadata);
   // A scheduled catalog lookup owns retries for its work. Do not issue
-  // a second request while rendering the source story.
+  // a second request while rendering the source story. Bound live book lookups per pass.
   const scheduled = new Set(paths.filter(p => p.links[0].target.kind === 'book')
     .map(p => normalize(p.links[0].target.label)));
-  const pending = selected.filter(s => s.work && !s.edition && !scheduled.has(normalize(s.work.title)));
+  const pending = selected.filter(s => s.work && !s.edition && !scheduled.has(normalize(s.work.title))).slice(0, 5);
   const resolved = await resolveStoryBooks(pending, {
     id: subject.id, name: subject.name, members, albums,
   });

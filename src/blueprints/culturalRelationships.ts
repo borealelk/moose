@@ -93,9 +93,14 @@ export function culturalSeeds(signals: RawSignalInput[], artist?: string): Route
       addFilms(passages ?? [], s.sourceUrl);
       for (const p of passages ?? []) {
         if (p.disputed) continue;
-        roots.push(...memberCredits(artist, [...roster], p, s.sourceUrl));
+        const memberRoutes = memberCredits(artist, [...roster], p, s.sourceUrl);
+        roots.push(...memberRoutes);
+        const authoredBooks = new Set(memberRoutes
+          .filter(r => r.links[0]?.target.kind === 'book')
+          .map(r => songKey(r.links[0].target.label)));
         for (const mention of p.mentions ?? []) {
           if (mention.style !== 'italic' || !mention.text || mention.text.length > 100) continue;
+          if (authoredBooks.has(songKey(mention.text))) continue;
           const before = p.text.slice(0, mention.start).split(/[.!?]\s+/).at(-1)!;
           if (uncertain.test(before)) continue;
           const published = before.match(/(\S+) (published|released) (?:(?:the first part of )?(?:his|her|their) (?:[\p{L}-]+ ){0,2}(book|novel|memoir|autobiography),? )?$/iu);
@@ -196,8 +201,12 @@ export function culturalStories(paths: Route[]): Connection[] {
     const last = links.at(-1)!;
     if (target.kind === 'project' || target.kind === 'composition') {
       const kind = target.kind === 'project' ? 'Other projects' : 'Compositions';
-      stories.push({ kind, title: target.label, sourceUrl,
-        story: root.label + ' ' + (links[0].relation === 'formed' ? 'helped form' : links[0].relation) + ' ' + target.label + '.' });
+      const rel = links[0].relation === 'joined' ? 'joined' : 'formed';
+      stories.push({
+        kind, title: target.label, sourceUrl,
+        ...(target.kind === 'project' && { project: { member: root.label, name: target.label, relation: rel } }),
+        story: root.label + ' ' + (links[0].relation === 'formed' ? 'helped form' : links[0].relation) + ' ' + target.label + '.',
+      });
     }
     if (target.kind === 'instrument' && target.facts) {
       stories.push({ kind: 'Instruments', title: root.label + ' · ' + target.label, sourceUrl,

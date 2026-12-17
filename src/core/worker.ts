@@ -208,13 +208,19 @@ function incremental(job: ClaimedCrawlJob) {
 async function deliver(job: ClaimedCrawlJob, event: string, metadata: Record<string, unknown>,
   listings: ResolvedListingInput[]) {
   if (!job.webhook_url) return;
+  const parsedUrl = new URL(job.webhook_url);
   const revision = incremental(job)
     ? Number((await pool.query("SELECT nextval('moose.delivery_revision') AS revision")).rows[0].revision)
     : undefined;
+  let outboundMetadata = metadata;
+  if (parsedUrl.searchParams.get('connections') === 'pull' && Array.isArray(metadata.connections)) {
+    const { connections, ...rest } = metadata;
+    outboundMetadata = { ...rest, connectionsCount: connections.length };
+  }
   const body = JSON.stringify({
-    dispatchId: new URL(job.webhook_url).searchParams.get('dispatchId'),
+    dispatchId: parsedUrl.searchParams.get('dispatchId'),
     event, revision, blueprint: job.subject.blueprint, externalKey: job.subject.externalKey,
-    name: job.subject.name, metadata, listings,
+    name: job.subject.name, metadata: outboundMetadata, listings,
   });
   const preview = event === 'subject.preview';
   const response = await politeFetch(job.webhook_url, {

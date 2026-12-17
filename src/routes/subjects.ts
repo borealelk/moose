@@ -196,6 +196,36 @@ subjectsRouter.get('/subjects/:externalKey', async (req, res, next) => {
   }
 });
 
+// Paginated read endpoint for subject stories/connections so webhooks stay thin.
+subjectsRouter.get('/subjects/:externalKey/connections', async (req, res, next) => {
+  try {
+    const key = decodeURIComponent(String(req.params.externalKey));
+    const cursor = Math.max(0, Number.parseInt(String(req.query.cursor ?? '0'), 10) || 0);
+    const rawLimit = Number.parseInt(String(req.query.limit ?? '50'), 10);
+    const limit = Math.min(100, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 50));
+
+    const subjectRes = await pool.query(
+      `SELECT external_key AS "externalKey", enriched_metadata AS "enrichedMetadata"
+       FROM moose.subjects
+       WHERE external_key = $1 OR id::text = $1
+       LIMIT 1`,
+      [key],
+    );
+    if (subjectRes.rows.length === 0) {
+      res.status(404).json({ error: 'Subject not found' });
+      return;
+    }
+
+    const row = subjectRes.rows[0];
+    const all = Array.isArray(row.enrichedMetadata?.connections) ? row.enrichedMetadata.connections : [];
+    const items = all.slice(cursor, cursor + limit);
+    const nextCursor = cursor + items.length < all.length ? String(cursor + items.length) : null;
+    res.json({ externalKey: row.externalKey, total: all.length, items, nextCursor });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Human feedback endpoint for training future Relevance Classifiers (e.g. from Save / Hide actions)
 subjectsRouter.post('/listings/:listingId/label', async (req, res, next) => {
   try {

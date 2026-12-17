@@ -393,7 +393,7 @@ test('curation favors corroboration and gives distinct songs a slot', async () =
     ({ song, story: 'Story ' + i, corroborated: i === 1, title: song, kind: 'Samples' }));
   const stories = await discoverStories({ name: 'Night Ferry' }, [{ signalType: 'song_evidence',
     payload: { connections } }], {}, []);
-  assert.deepEqual(stories.map(s => s.story), ['Story 1','Story 2','Story 3']);
+  assert.deepEqual(stories.map(s => s.story), ['Story 1','Story 2','Story 3','Story 4']);
 });
 
 test('independent catalog sources publish before a stalled article and merge fields by authority', async () => {
@@ -1152,4 +1152,123 @@ test('a cancelled job aborts its in-flight provider call without retrying', asyn
   await assert.rejects(withRequestScope(controller.signal,false,() => withoutHttpTraces(() =>
     politeFetch('https://example.test', { provider:'bookseller',maxAttempts:3 }))),/cancelled job/);
   assert.equal(attempts,1);
+});
+
+test('song research prioritizes verified catalog and article tracks ahead of unverified Discogs leads', async () => {
+  const { expandArtist } = await import('../src/harvesters/artistGraph.ts');
+  const lookedUp = [];
+  const mbid = '11111111-1111-4111-8111-111111111111';
+  const recId = '22222222-2222-4222-8222-222222222222';
+  const request = async url => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'en.wikipedia.org') {
+      lookedUp.push(parsed.searchParams.get('titles') ?? '');
+      return { ok: true, status: 200, bodyText: JSON.stringify({ query: { pages: {} } }) };
+    }
+    return { ok: false, status: 404, bodyText: '' };
+  };
+  const previous = [{
+    source: 'musicbrainz', signalType: 'catalog_page', externalKey: mbid, title: 'Echoes', content: '',
+    payload: {
+      pending: [
+        { title: 'Discogs Deep Track', path: [{ kind: 'album', id: 'discogs:99', name: 'LP' }] },
+        { title: 'Article Single' },
+        { title: 'Verified Track', catalog: [], verification: { via: 'release', recordingId: recId } },
+      ],
+      nextOffset: null, round: 1, catalogFailures: 0, catalogReadyAt: 0, delaySeconds: 1,
+    },
+  }];
+  await expandArtist({
+    subject: { name: 'Echoes', blueprint: 'music-artist' },
+    accumulatedMetadata: { musicbrainzId: mbid, discogsId: '42' },
+    existingSignals: [],
+  }, previous, request, '');
+  const idx = name => lookedUp.findIndex(q => q.includes(name));
+  assert.ok(idx('Verified Track') >= 0 && idx('Article Single') > idx('Verified Track'));
+  assert.ok(idx('Discogs Deep Track') > idx('Article Single'));
+});
+
+test('culturalSeeds collapses duplicate book_reference when memberCredits already authored the same book', async () => {
+  const { culturalSeeds } = await import('../src/blueprints/culturalRelationships.ts');
+  const text = 'Billy Corgan published his poetry book, Blinking with Fists, in 2004.';
+  const start = text.indexOf('Blinking with Fists');
+  const signals = [
+    { source: 'musicbrainz', signalType: 'member_roster', title: 'Members', content: '',
+      payload: { members: [{ name: 'Billy Corgan', mbid: '33333333-3333-4333-8333-333333333333' }] } },
+    { source: 'wikipedia', signalType: 'lore_text', title: 'The Smashing Pumpkins', content: text,
+      sourceUrl: 'https://en.wikipedia.org/wiki/The_Smashing_Pumpkins#Post-breakup',
+      payload: { passages: [{ text, disputed: false, mentions: [
+        { text: 'Blinking with Fists', style: 'italic', start, end: start + 'Blinking with Fists'.length },
+      ] }] } },
+  ];
+  const books = culturalSeeds(signals, 'The Smashing Pumpkins').filter(r => r.links[0]?.target.kind === 'book');
+  assert.equal(books.length, 1);
+  assert.equal(books[0].links[0].relation, 'authored');
+  assert.equal(books[0].root.label, 'Billy Corgan');
+});
+
+test('recordStories deduplicates multiple remixes resolving to the same recording and physical release', async () => {
+  const { recordStories } = await import('../src/blueprints/musicRelationships.ts');
+  const targetRec = '44444444-4444-4444-8444-444444444444';
+  const releaseId = '55555555-5555-4555-8555-555555555555';
+  const makePath = (song, recId) => ({
+    root: { kind: 'recording', id: recId, label: song },
+    links: [
+      { relation: 'remix_of', evidence: 'https://musicbrainz.org/recording/' + recId,
+        target: { kind: 'recording', id: targetRec, label: 'Hurricane' } },
+      { relation: 'appears_on', evidence: 'https://musicbrainz.org/release/' + releaseId,
+        target: { kind: 'release', id: releaseId, label: 'This Is War',
+          facts: { performer: 'Thirty Seconds to Mars', format: '12" Vinyl', year: '2009' } } },
+    ],
+  });
+  const stories = recordStories([
+    makePath('Hurricane (Remix A)', '66666666-6666-4666-8666-666666666666'),
+    makePath('Hurricane (Remix B)', '77777777-7777-4777-8777-777777777777'),
+  ]);
+  assert.equal(stories.length, 1);
+  assert.equal(stories[0].song, 'Hurricane (Remix A)');
+});
+
+test('discoveryEval computes coverage, truncation and baseline deltas offline', async () => {
+  const { evaluateSnapshot, diffScorecards } = await import('../src/core/discoveryEval.ts');
+  const wiki = 'https://en.wikipedia.org/wiki/Sample_Band';
+  const makeSong = (n) => ({
+    source: 'song-research', signalType: 'song_evidence', title: 'Track ' + n, externalKey: 'song-' + n,
+    content: 'Story ' + n,
+    payload: { connections: [{ kind: 'Samples', title: 'Inside “Track ' + n + '”', song: 'Track ' + n,
+      story: 'Story ' + n, sourceUrl: wiki }] },
+  });
+  const before = evaluateSnapshot([
+    { name: 'Sample Band', signals: [makeSong(1), makeSong(2)] },
+    { name: 'Empty Band', signals: [] },
+  ]);
+  const after = evaluateSnapshot([
+    { name: 'Sample Band', signals: [makeSong(1), makeSong(2), makeSong(3), makeSong(4)] },
+    { name: 'Empty Band', signals: [] },
+  ]);
+  assert.equal(before.artistsWithStories, 1);
+  assert.equal(before.coveragePct, 50);
+  assert.equal(before.truncatedStories, 0);
+  assert.equal(after.totalUniqueCandidates, 4);
+  assert.equal(after.totalSelectedStories, 4);
+  assert.equal(after.truncatedStories, 0);
+  assert.equal(after.artistsTruncated, 0);
+  const diff = diffScorecards(before, after);
+  assert.equal(diff.totalSelectedStories, 2);
+  assert.equal(diff.truncatedStories, 0);
+  assert.equal(diff.byKind.Samples, 2);
+});
+
+test('culturalStories attaches structured project metadata for member side projects', async () => {
+  const { culturalStories } = await import('../src/blueprints/culturalRelationships.ts');
+  const [story] = culturalStories([{
+    root: { kind: 'member', id: 'm1', label: 'Daron Malakian' },
+    links: [{
+      relation: 'formed',
+      evidence: 'https://en.wikipedia.org/wiki/System_of_a_Down#Hiatus',
+      target: { kind: 'project', id: 'p1', label: 'Scars on Broadway' },
+    }],
+  }]);
+  assert.equal(story.kind, 'Other projects');
+  assert.deepEqual(story.project, { member: 'Daron Malakian', name: 'Scars on Broadway', relation: 'formed' });
 });

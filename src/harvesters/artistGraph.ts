@@ -86,6 +86,13 @@ function backoff(failures: number) {
   return Math.min(6 * 3600, 60 * 2 ** Math.min(failures - 1, 9));
 }
 
+function taskPriority(task: Task): number {
+  if (task.catalog?.length) return 0;
+  if (task.catalog || task.verification?.via === 'release' || task.verification?.via === 'recording') return 1;
+  if (!task.path?.[0]?.id?.startsWith('discogs:')) return 2;
+  return 3;
+}
+
 function queueTracks(root: Node, queue: Map<string, Task>, completed: Set<string>) {
   // The provider bounds the page. Never drop the tail of a large track list.
   const nodes = 1 + (root.children ?? []).reduce((n, child) => n + 1 + (child.children?.length ?? 0), 0);
@@ -271,7 +278,7 @@ export async function expandArtist(ctx: HarvestContext, previous: RawSignalInput
   }
 
   const due = [...queue.values()].filter(task => (task.readyAt ?? 0) <= now)
-    .sort((a, b) => (a.failures ?? 0) - (b.failures ?? 0));
+    .sort((a, b) => (a.failures ?? 0) - (b.failures ?? 0) || taskPriority(a) - taskPriority(b));
   const known = new Map<string, SongClaim[]>();
   const retries = new Map<string, SongRetry>();
   for (const task of due) {
