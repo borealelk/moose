@@ -1272,3 +1272,35 @@ test('culturalStories attaches structured project metadata for member side proje
   assert.equal(story.kind, 'Other projects');
   assert.deepEqual(story.project, { member: 'Daron Malakian', name: 'Scars on Broadway', relation: 'formed' });
 });
+
+test('mediaCredits extracts video game and TV placements into In games and On TV stories', async () => {
+  const { culturalSeeds, culturalStories } = await import('../src/blueprints/culturalRelationships.ts');
+  const gameText = 'Their song "Exit" was featured in the 2004 video game Driv3r.';
+  const tvText = 'Their song "Baby Blue" was featured in the television series Breaking Bad.';
+  const mkMention = (text, phrase, extra) => {
+    const start = text.indexOf(phrase);
+    return { text: phrase, start, end: start + phrase.length, ...extra };
+  };
+  const signals = [
+    { source: 'wikipedia', signalType: 'lore_text', title: 'Test Band', content: gameText,
+      sourceUrl: 'https://en.wikipedia.org/wiki/Test_Band#Media',
+      payload: { passages: [
+        { text: gameText, disputed: false, mentions: [
+          mkMention(gameText, 'Exit', { style: 'quoted' }),
+          mkMention(gameText, 'Driv3r', { style: 'italic', page: 'Driv3r' }),
+        ] },
+        { text: tvText, disputed: false, mentions: [
+          mkMention(tvText, 'Baby Blue', { style: 'quoted' }),
+          mkMention(tvText, 'Breaking Bad', { style: 'italic', page: 'Breaking_Bad' }),
+        ] },
+      ] } },
+  ];
+  const stories = culturalStories(culturalSeeds(signals, 'Test Band'));
+  assert.equal(stories.length, 2);
+  assert.equal(stories[0].kind, 'In games');
+  assert.equal(stories[0].title, 'Driv3r');
+  assert.equal(stories[0].song, 'Exit');
+  assert.equal(stories[1].kind, 'On TV');
+  assert.equal(stories[1].title, 'Breaking Bad');
+  assert.equal(stories[1].song, 'Baby Blue');
+});

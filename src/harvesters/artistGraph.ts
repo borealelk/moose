@@ -155,13 +155,20 @@ export async function expandArtist(ctx: HarvestContext, previous: RawSignalInput
 
   // Tracklists are leads only. Reuse existing evidence and pending work
   // across editions, providers and pages, even after enumeration started.
+  // Bound unverified Discogs-only queue entries per artist so MusicBrainz
+  // research isn't buried under hundreds of unverified album cuts.
+  const MAX_DISCOGS_PENDING = 40;
+  let discogsPending = [...queue.values()].filter(t => taskPriority(t) === 3).length;
   for (const signal of ctx.existingSignals) {
+    if (discogsPending >= MAX_DISCOGS_PENDING) break;
     if (signal.source !== 'discogs' || signal.signalType !== 'tracklist' ||
         signal.payload?.artist !== meta.discogsId || !Array.isArray(signal.payload?.tracks)) continue;
     for (const title of songTitles(signal.payload.tracks)) {
+      if (discogsPending >= MAX_DISCOGS_PENDING) break;
       const normalized = songKey(title);
       if (!completed.has(normalized) && !queue.has(normalized)) {
         queue.set(normalized, { title, path: [{ kind: 'album', id: 'discogs:' + signal.payload.releaseId, name: signal.title }] });
+        discogsPending++;
       }
     }
   }

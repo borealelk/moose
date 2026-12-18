@@ -5,7 +5,7 @@ import { extractConnections, matchesArtistPage, type Connection } from '../extra
 import { claimsFromProse, songKey, type SongClaim } from '../extractors/songClaims.js';
 import { wikiEvidence, type Passage } from '../harvesters/wikiEvidence.js';
 import { memberCredits } from '../extractors/memberCredits.js';
-import { filmCredits, wikiTitle } from '../extractors/filmCredits.js';
+import { filmCredits, mediaCredits, wikiTitle } from '../extractors/filmCredits.js';
 import { resolveBook } from '../resolvers/bookEditions.js';
 
 const wiki = 'https://en.wikipedia.org/wiki/';
@@ -70,10 +70,17 @@ export function culturalSeeds(signals: RawSignalInput[], artist?: string): Route
     }
   }
   function addFilms(passages: Passage[], evidence: string, song?: string) {
-    for (const p of passages) for (const { song: label, title, link, year, usage, cover } of filmCredits(p, titles, song)) {
-      roots.push({ root: { kind: 'song', id: key(artist ?? '', label), label, ...(cover && { facts: { version: 'cover' } }) },
-        links: [{ relation: usage, evidence, target: { kind: 'film', label: title,
-          id: key(link, year, title), facts: { link, year } } }] });
+    for (const p of passages) {
+      for (const { song: label, title, link, year, usage, cover } of filmCredits(p, titles, song)) {
+        roots.push({ root: { kind: 'song', id: key(artist ?? '', label), label, ...(cover && { facts: { version: 'cover' } }) },
+          links: [{ relation: usage, evidence, target: { kind: 'film', label: title,
+            id: key(link, year, title), facts: { link, year } } }] });
+      }
+      for (const { song: label, title, link, year, medium, cover } of mediaCredits(p, titles, song)) {
+        roots.push({ root: { kind: 'song', id: key(artist ?? '', label), label, ...(cover && { facts: { version: 'cover' } }) },
+          links: [{ relation: medium === 'game' ? 'in_game' : 'on_tv', evidence, target: { kind: medium, label: title,
+            id: key(link, year, title), facts: { link, year } } }] });
+      }
     }
   }
   for (const s of signals) {
@@ -206,6 +213,16 @@ export function culturalStories(paths: Route[]): Connection[] {
         kind, title: target.label, sourceUrl,
         ...(target.kind === 'project' && { project: { member: root.label, name: target.label, relation: rel } }),
         story: root.label + ' ' + (links[0].relation === 'formed' ? 'helped form' : links[0].relation) + ' ' + target.label + '.',
+      });
+    }
+    if (target.kind === 'game' || target.kind === 'tv') {
+      const year = target.facts?.year ? ' (' + target.facts.year + ')' : '';
+      const kind = target.kind === 'game' ? 'In games' : 'On TV';
+      const cover = root.facts?.version === 'cover' ? 'cover of ' : '';
+      stories.push({
+        kind, title: target.label, song: root.label, sourceUrl,
+        story: 'Their ' + cover + '“' + root.label + '” was featured in the ' +
+          (target.kind === 'game' ? 'video game ' : 'series ') + target.label + year + '.',
       });
     }
     if (target.kind === 'instrument' && target.facts) {
